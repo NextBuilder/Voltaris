@@ -152,6 +152,15 @@ Every stage runs the same loop, and it is not optional:
 | Manufacturing files | kicad-manufacture | `kicad-manufacture-agent` |
 | Simulation | kicad-simulation | — |
 
+Four hard rules sit on top of the loop:
+
+1. **Spec before layout** — `set_design_spec` with every rail's real maximum current, the board
+   size and keep-outs, and the parts that dissipate power.
+2. **Pinout before placement** — every IC, LED and connector checked against its datasheet.
+3. **Evidence, not opinion** — never call a stage done from a partial check.
+4. **One release gate** — `release_check` must say READY; `export_manufacturing_package`
+   refuses anything else unless the user accepts the risk in writing.
+
 Delegating the work itself:
 
 - A complete multi-block schematic build or rework → `kicad-schematic-build-agent`.

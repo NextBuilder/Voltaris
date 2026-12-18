@@ -202,9 +202,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "smart_layout",
-        description: "One-call layout engines: route the whole board (A* autorouter with vias and priorities), plan a professional placement, polish the finish (pin labels, pours, stitching, name block) and audit engineering and beauty",
+        description: "One-call layout engines and the release gate: route the whole board (A* autorouter with vias and priorities), plan a professional placement, polish the finish (pin labels, pours, stitching, name block), audit engineering and beauty, lock the design spec, check copper against IPC-2152/2221, thermal and return paths, stitch isolated ground pads, and release_check",
         category: "pcb",
-        tool_count: 4,
+        tool_count: 9,
     },
     ToolsetMeta {
         name: "visual_review",

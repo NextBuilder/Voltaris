@@ -41,7 +41,12 @@ load_toolset('design_checks')
 load_toolset('block_diagram')
 load_toolset('datasheet')
 load_toolset('design_history')
+load_toolset('smart_layout')
 ```
+
+Start with `release_check` on the board: its verdict and every finding, grouped by root cause.
+Then `get_design_spec` and `check_board` — every rail's copper against IPC-2152 for its real
+current, vias per layer change, part temperatures, return paths of fast nets.
 
 Collect evidence:
 1. `run_erc` on the root schematic; `find_shorted_nets`; `find_single_pin_nets`
@@ -61,5 +66,6 @@ Collect evidence:
 ## Report
 
 A table of findings: severity (blocker / major / minor), reference designator, evidence, fix.
-Then a verdict: READY only when there are no blockers or majors and no check is INCOMPLETE;
+Then a verdict: READY only when `release_check` says READY, there are no blockers or majors and
+no check is INCOMPLETE — never on a partial review;
 otherwise NOT READY or INCOMPLETE with the missing evidence named.

@@ -40,17 +40,23 @@ load_toolset('design_history')
 load_toolset('visual_review')
 ```
 
-1. `snapshot_design` before the first change.
+1. `snapshot_design` before the first change. `get_design_spec`: stop and ask for it if a rail
+   has no current. Every IC, LED and connector pinout checked against its datasheet before
+   placement.
 2. Board setup: outline sized from the courtyards (45–60 % fill), mounting holes, stackup,
-   net classes from `calc_trace_width` for every power net, `set_design_rules` for the fab.
+   net classes sized from the spec currents (IPC-2152, `calc_trace_width`) for every power net,
+   `set_design_rules` for the fab.
 3. Placement: `smart_place` dry run with `label_lane`, review every move, apply. Then
    `score_placement` and `audit_layout`; fix every courtyard overlap and decoupling distance
    before any copper. Switching loops at the IC pins in the datasheet's order.
 4. Routing: power and critical nets first by hand or `route_board` with net widths, then the
-   rest; pours and ground vias; `refill_zones`.
+   rest; pours and ground vias; `refill_zones`; `stitch_ground` for any ground pad the pours
+   miss; `refill_zones` again.
 5. Silkscreen: `polish_board` with the captions, product style, dry run then apply.
-6. Self-audit until clean: `run_drc`, `audit_layout` (engineering and beauty A, or every
-   finding explained), `run_design_checks`, `render_board_3d` iso, top and bottom.
+6. Self-audit in one pass until clean: `run_drc`, `check_board` (no errors), `audit_layout`
+   (engineering and beauty A, or every finding explained), `run_design_checks`,
+   `release_check` READY (or every remaining item explained), `render_board_3d` iso, top and
+   bottom. Never report done before `release_check` ran on the final copper.
 7. Save, `snapshot_design` labelled "layout complete".
 
 ## Report

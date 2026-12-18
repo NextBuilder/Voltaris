@@ -15,12 +15,12 @@ load first and the agent that reviews it. A successful tool call appends one `[v
 when it starts a stage (the skill to load, once per session) or ends one (the review agent to
 run: `kicad-design-review-agent` after `run_erc`, `kicad-pro-review-agent` after an applied
 `route_board` or `polish_board` and after `run_drc`, `kicad-manufacture-agent` after
-`export_manufacturing_package`). Source: `crates/voltaris-core/src/mcp/guide.rs`.
+`export_manufacturing_package`). `release_check` is the gate before both. Source: `crates/voltaris-core/src/mcp/guide.rs`.
 
 ## Overview
 
 - **33 toolsets** organized into 14 categories
-- **257 registered tools** + **7 always-visible meta-tools** = **264 total**
+- **262 registered tools** + **7 always-visible meta-tools** = **269 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<voltaris dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -593,7 +593,7 @@ These carry footprints and a `nets` map, so `apply_template` also returns a wiri
 |------|-------------|
 | `read_datasheet` | By path, URL, MPN or LCSC number: cached download, page-by-page text, and the pin description, absolute maximum ratings, operating conditions, electrical characteristics, typical application, layout, thermal, package and ordering sections with page numbers; query matches and full pages on request. |
 
-### `smart_layout` · 4 tools
+### `smart_layout` · 9 tools
 **Purpose:** One-call layout engines that work live on the board open in KiCad. Each mutating tool plans first and applies only with the plan's revision, as one undo step.
 **Source:** [`crates/voltaris-core/src/tools/smart_layout/mod.rs`](../crates/voltaris-core/src/tools/smart_layout/mod.rs)
 
@@ -603,6 +603,11 @@ These carry footprints and a `nets` map, so `apply_template` also returns a wiri
 | `smart_place` | Placement planner and optimizer that respects keep-out rule areas: connectors flush on an edge, main ICs centred, decoupling capacitors beside the power pin they serve, other parts beside what they connect to, grid-snapped, overlap-free and row-aligned, then moves, turns and swaps that shorten the ratsnest and cut its crossings. Keeps a label lane (`label_lane`, default 2.6 mm) free beside every connector for pin strips and captions. Modes: improve (refine a person's layout), replace (fresh placement, annealed), respect (place only what is missing). Reports every move, connection length and crossings before and after. |
 | `polish_board` | Maker-brand finish. Product style (default): each connector row gets a framed pin strip with divider lines and a bold caption from `captions` ("J2": "MOTOR A"), shared pin prefixes shortened, buttons and LEDs get caption badges, test points a framed row; `style: plain` gives simple pin labels. Also: every reference designator tidied (one size, upright, beside its part, off copper, rows consistent) or hidden, a knockout product name/version block, bottom brand line, ground pour mirrored to the second outer layer, and a grid of ground stitching vias. |
 | `audit_layout` | Engineering and beauty review with scores and grades, calibrated on 50 shipped open-hardware boards from 2 to 8 layers (KiCad 5 to 10 files): unrouted connections (pours, castellated pins, custom pads, T-junctions and arc tracks count), fast vias without a ground return via (aware of shared reference planes), fast traces near the edge, far decoupling, long thin power tracks, acute corners, vias in pads, no ground plane, off-angle tracks, width sprawl, unlabelled connectors, missing name or version, sharp corners, missing holes, sparse stitching, courtyard overlaps (polygon-accurate, ignoring DRC exclusions), silkscreen artwork counted as labels and product name, copper or parts inside keep-out areas, and designator problems. Repeated findings are grouped. Each finding names the fixing tool. |
+| `set_design_spec` | Lock the requirements before layout, stored beside the board in `.voltaris/spec.json`: board size and keep-outs, copper weights, allowed temperature rise, ambient, every rail with its real maximum current, parts that dissipate power (LDO, buck, MOSFET, diode, resistor or a given loss), fast nets. Arrays merge by net or reference. |
+| `get_design_spec` | Read the stored design spec. |
+| `check_board` | Engineering checks on the real copper in one call: connectivity (pads cut off from their net, dead copper; matches KiCad's own count on real boards), power (every power-net track against IPC-2152 for PASS and IPC-2221 as the hard minimum, at the spec current, plus vias per layer change), thermal (first-order junction and board temperature of every hot part from the copper around it), return paths (high-speed and fast-edge nets without a plane on the adjacent layer, layer changes with no ground via within 2.5 mm). |
+| `stitch_ground` | Join every ground pad the pours miss: the nearest spot within 2.5 mm where a via lands in the main ground pour with clearance to every other net, plus a short track. Plans first, applies live as one undo step. |
+| `release_check` | The release gate: spec present, KiCad ERC, DRC with schematic parity, nets present, connectivity, power copper, thermal and return paths. READY, READY WITH WARNINGS, NOT READY or INCOMPLETE (a check that could not run is never a pass), with the fixes ranked. `export_manufacturing_package` runs it first. |
 
 ---
 
@@ -624,7 +629,7 @@ These carry footprints and a `nets` map, so `apply_template` also returns a wiri
 
 | Tool | Description |
 |------|-------------|
-| `export_manufacturing_package` | Generate Gerbers, drill, fab-house BOM, and pick-and-place. JLCPCB assembly requires the exact board open with IPC enabled: native pad-box midpoints and board exports share a stable live snapshot, then versioned CPL corrections apply. Geometry and correction evidence remain separate; Component Placements preview is required. |
+| `export_manufacturing_package` | Generate Gerbers, drill, fab-house BOM, and pick-and-place. JLCPCB assembly requires the exact board open with IPC enabled: native pad-box midpoints and board exports share a stable live snapshot, then versioned CPL corrections apply. Geometry and correction evidence remain separate; Component Placements preview is required. Runs `release_check` first and writes nothing for a board that is NOT READY or INCOMPLETE unless `accept_risks` records the user's reason. |
 | `validate_for_manufacturing` | Board pre-flight before ordering: checks outline, design rules, footprints, routing evidence, and complete DRC results. |
 | `estimate_cost` | Estimate total manufacturing cost from board dimensions, layers, and footprint count, with an itemized breakdown. |
 

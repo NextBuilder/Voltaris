@@ -58,7 +58,10 @@ one current authority, and no decision rests on an undated table in this skill.
 
 ## 2. Establish direct design evidence
 
-Run direct KiCad DRC against the saved target board and resolve every error or
+Run `release_check` (load_toolset('smart_layout')) until it says READY.
+`export_manufacturing_package` runs it itself and writes nothing for NOT READY or INCOMPLETE;
+`accept_risks` exists only for a reason the user gave in writing, and that reason goes into the
+fab notes. Run direct KiCad DRC against the saved target board and resolve every error or
 record a deliberate, reviewable waiver. Then run:
 
 ```

@@ -6,6 +6,7 @@
 //! between the plan the user saw and the edit KiCad receives.
 
 pub(crate) mod audit;
+pub(crate) mod gate;
 pub(crate) mod model;
 pub(crate) mod placer;
 pub(crate) mod polish;
@@ -171,6 +172,92 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["board"]
             }),
             |args, ctx| async move { handle_audit(args, ctx).await }
+        ),
+        tool!(
+            "set_design_spec",
+            "Lock the design requirements before layout, stored beside the board in .voltaris/spec.json: \
+             board size and keep-outs, copper (outer_oz, inner_oz), temp_rise_c (default 20), ambient_c \
+             (default 40), rails [{net, voltage, current_a}] with each rail's real maximum current, parts \
+             [{ref, kind ldo|buck|boost|mosfet|diode|resistor, vin, vout, current_a, loss_w, theta_jc_c_w, \
+             tj_max_c}] that dissipate power, and fast_nets (name fragments). Arrays merge by net/ref. \
+             check_board and release_check read it; release_check is INCOMPLETE without it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb" },
+                    "spec": { "type": "object" },
+                    "replace": { "type": "boolean", "default": false }
+                },
+                "required": ["board", "spec"]
+            }),
+            |args, _ctx| async move { handle_set_spec(args) }
+        ),
+        tool!(
+            "get_design_spec",
+            "Read the design spec stored beside the board (what set_design_spec wrote).",
+            json!({
+                "type": "object",
+                "properties": { "board": { "type": "string", "description": "Path to the .kicad_pcb" } },
+                "required": ["board"]
+            }),
+            |args, _ctx| async move { handle_get_spec(args) }
+        ),
+        tool!(
+            "check_board",
+            "Engineering checks on the real copper, in one call: connectivity (pads cut off from their \
+             net, dead copper), power (every power-net track against IPC-2152 and IPC-2221 for its spec \
+             current, vias per layer change), thermal (junction and board temperature of every part \
+             the spec lists as dissipating power, from its copper), return_paths (high-speed and \
+             fast-edge signals without a plane on the adjacent layer, layer changes without a nearby \
+             ground via). Refill zones first so the pours are current.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb" },
+                    "checks": { "type": "array", "items": { "type": "string", "enum": ["connectivity", "power", "thermal", "return_paths"] } }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_check_board(args, ctx).await }
+        ),
+        tool!(
+            "stitch_ground",
+            "Join every ground pad the pours do not reach: for each isolated pad, the nearest spot \
+             within 2.5 mm where a via lands in the main ground pour with clearance to every other \
+             net, plus a short track from the pad. Dry run by default; apply with dry_run false and \
+             the plan_revision, then refill_zones and run_drc.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb open in KiCad" },
+                    "net": { "type": "string", "default": "GND" },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "expected_plan_revision": { "type": "string" },
+                    "via_size": { "type": "number", "default": 0.6 },
+                    "via_drill": { "type": "number", "default": 0.3 },
+                    "clearance": { "type": "number", "default": 0.2 },
+                    "track_width": { "type": "number", "default": 0.3 }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_stitch(args, ctx).await }
+        ),
+        tool!(
+            "release_check",
+            "The release gate, on the saved design: spec present, KiCad ERC and DRC (with \
+             schematic parity), connectivity, power copper (IPC-2152/2221), thermal and return \
+             paths. Verdict READY, READY WITH WARNINGS, NOT READY or INCOMPLETE — a check that \
+             could not run is never a pass — with the fixes ranked. A board is finished only when \
+             this says READY; export_manufacturing_package runs it first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb" },
+                    "schematic": { "type": "string", "description": "Root .kicad_sch (default: beside the board)" }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_release(args, ctx).await }
         ),
     ]
 }
@@ -817,4 +904,277 @@ async fn handle_audit(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
         "metrics": a.metrics,
         "note": "Scores are heuristics on top of KiCad's DRC, not a replacement for it; run_drc stays the authority on clearances and connectivity."
     })))
+}
+
+fn spec_path(board: &std::path::Path) -> std::path::PathBuf {
+    board
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(".voltaris")
+        .join("spec.json")
+}
+
+pub(crate) fn load_spec(board: &std::path::Path) -> Option<Value> {
+    std::fs::read_to_string(spec_path(board))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+fn merge_spec(target: &mut Value, patch: &Value) {
+    let (Some(t), Some(p)) = (target.as_object_mut(), patch.as_object()) else {
+        *target = patch.clone();
+        return;
+    };
+    for (k, v) in p {
+        match (t.get_mut(k), v) {
+            (Some(Value::Array(old)), Value::Array(new))
+                if new
+                    .iter()
+                    .all(|x| x.get("net").is_some() || x.get("ref").is_some()) =>
+            {
+                for x in new {
+                    let key = if x.get("net").is_some() { "net" } else { "ref" };
+                    match old.iter_mut().find(|y| y.get(key) == x.get(key)) {
+                        Some(y) => merge_spec(y, x),
+                        None => old.push(x.clone()),
+                    }
+                }
+            }
+            (Some(old @ Value::Object(_)), Value::Object(_)) => merge_spec(old, v),
+            _ => {
+                t.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+fn handle_set_spec(args: &Value) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let Some(patch) = args.get("spec").filter(|v| v.is_object()) else {
+        return Ok(invalid_arg("spec", "an object"));
+    };
+    let mut spec = if args["replace"].as_bool().unwrap_or(false) {
+        json!({})
+    } else {
+        load_spec(&board).unwrap_or_else(|| json!({}))
+    };
+    merge_spec(&mut spec, patch);
+    if let Err(e) = serde_json::from_value::<gate::Spec>(spec.clone()) {
+        return Ok(invalid_arg(
+            "spec",
+            &format!("does not match the spec shape: {e}"),
+        ));
+    }
+    let path = spec_path(&board);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&spec)?)?;
+    Ok(CallToolResult::json(
+        &json!({ "saved": path.display().to_string(), "spec": spec }),
+    ))
+}
+
+fn handle_get_spec(args: &Value) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    Ok(CallToolResult::json(&load_spec(&board).unwrap_or_else(|| {
+        json!({ "missing": true, "next": "Write the spec with set_design_spec before placement: board size and keep-outs, every rail with its real maximum current, parts that dissipate power, fast nets, copper weight." })
+    })))
+}
+
+pub(crate) fn engineering(
+    content: &str,
+    spec: &gate::Spec,
+    only: Option<&[String]>,
+) -> anyhow::Result<(Value, gate::Model, gate::Connectivity)> {
+    let tree = voltaris_sexp::parse_sexp(content)?;
+    let board = Board::from_tree(&tree);
+    let m = gate::Model::from_tree(&tree, &board);
+    let want = |k: &str| only.is_none_or(|o| o.iter().any(|x| x == k));
+    let conn = gate::connectivity(&m);
+    let mut out = serde_json::Map::new();
+    if want("connectivity") {
+        out.insert("connectivity".into(), gate::connectivity_json(&conn));
+    }
+    if want("power") {
+        out.insert("power".into(), gate::power_gate(&m, spec));
+    }
+    if want("thermal") {
+        out.insert("thermal".into(), gate::thermal(&m, spec));
+    }
+    if want("return_paths") {
+        out.insert("return_paths".into(), gate::return_paths(&m, spec));
+    }
+    Ok((Value::Object(out), m, conn))
+}
+
+fn parse_spec(v: Option<Value>) -> gate::Spec {
+    v.and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+async fn handle_check_board(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    let (path, content, source) = load!(ctx, args);
+    let raw = load_spec(&path);
+    let spec = parse_spec(raw.clone());
+    let only = str_list(args, "checks");
+    let (mut out, _, _) = engineering(&content, &spec, only.as_deref())?;
+    out["source"] = json!(source);
+    out["spec"] = json!(if raw.is_some() {
+        "loaded"
+    } else {
+        "missing: power and thermal need set_design_spec"
+    });
+    Ok(CallToolResult::json(&out))
+}
+
+async fn handle_stitch(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    let (path, content, source) = load!(ctx, args);
+    let net = opt_str(args, "net").unwrap_or("GND").to_string();
+    let (via_size, via_drill) = (
+        f64_arg(args, "via_size", 0.6),
+        f64_arg(args, "via_drill", 0.3),
+    );
+    let (clearance, width) = (
+        f64_arg(args, "clearance", 0.2),
+        f64_arg(args, "track_width", 0.3),
+    );
+    let (_, m, conn) = engineering(
+        &content,
+        &gate::Spec::default(),
+        Some(&["connectivity".to_string()]),
+    )?;
+    let (plan, skipped) = gate::stitch_plan(&m, &conn, &net, via_size, clearance, width);
+    let rev = revision(&content, "stitch_ground", args);
+    let dry = args["dry_run"].as_bool().unwrap_or(true);
+    if dry || plan.is_empty() {
+        return Ok(CallToolResult::json(&json!({
+            "dry_run": true, "source": source, "plan_revision": rev, "net": net,
+            "plan": plan, "skipped": skipped,
+            "next": if plan.is_empty() { "Nothing to stitch." } else { "Apply with dry_run false and this plan_revision, then refill_zones and run_drc." }
+        })));
+    }
+    if let Some(refusal) = check_revision(args, &rev, "stitch_ground") {
+        return Ok(refusal);
+    }
+    let count = plan.len();
+    let applied = apply_live(ctx, &path, "stitch_ground", move |c, doc| {
+        c.run_commit("Voltaris stitch_ground", |c| {
+            let code = c.resolve_net_code_in(doc.clone(), &net)?;
+            let mut items = Vec::new();
+            for s in &plan {
+                let t = builders::build_track(
+                    &net, code, &s.layer, width, s.from.0, s.from.1, s.via.0, s.via.1,
+                );
+                items.push(builders::pack_any(&t, "kiapi.board.types.Track"));
+                let v = builders::build_via(&net, code, s.via.0, s.via.1, via_drill, via_size);
+                items.push(builders::pack_any(&v, "kiapi.board.types.Via"));
+            }
+            let n = items.len();
+            c.create_items_in(doc.clone(), items)?;
+            Ok(n)
+        })
+    })
+    .await?;
+    match applied {
+        Ok(n) => Ok(CallToolResult::json(&json!({
+            "dry_run": false, "applied_items": n, "stitched_pads": count, "skipped": skipped,
+            "undo": "One KiCad undo step removes the vias and tracks.",
+            "next": "refill_zones, then run_drc and check_board."
+        }))),
+        Err(r) => Ok(r),
+    }
+}
+
+pub(crate) async fn release_report(
+    board: &std::path::Path,
+    schematic: Option<std::path::PathBuf>,
+    ctx: &ToolContext,
+) -> anyhow::Result<Value> {
+    let content = tokio::fs::read_to_string(board).await?;
+    let raw = load_spec(board);
+    let spec = parse_spec(raw.clone());
+    let (eng, m, _) = engineering(&content, &spec, None)?;
+    let spec_section = if raw.is_some() {
+        json!({ "findings": [] })
+    } else {
+        json!({ "findings": [{ "severity": "blocked", "rule": "spec_missing", "message": "No design spec beside the board.", "fix": "set_design_spec with every rail's current." }] })
+    };
+    let drc = match crate::tools::cli::run_drc(&ctx.config.kicad_cli, board, true).await {
+        Ok(r) => {
+            let missing: Vec<&str> = r.missing_categories();
+            let mut findings: Vec<Value> = r
+                .all()
+                .filter(|v| v.severity == "error")
+                .take(40)
+                .map(|v| json!({ "severity": "error", "rule": v.rule, "message": v.description }))
+                .collect();
+            findings.extend(missing.iter().map(|c| json!({ "severity": "blocked", "rule": "drc_incomplete", "message": format!("DRC did not report {c}") })));
+            Some(
+                json!({ "errors": r.error_count().saturating_sub(findings.iter().filter(|f| f["severity"] == "error").count()), "findings": findings }),
+            )
+        }
+        Err(_) => None,
+    };
+    let sch = schematic.unwrap_or_else(|| board.with_extension("kicad_sch"));
+    let erc = if sch.exists() {
+        match crate::tools::cli::run_erc(&ctx.config.kicad_cli, &sch).await {
+            Ok(r) => Some(
+                json!({ "findings": r.violations.iter().filter(|v| v.severity == "error").take(40).map(|v| json!({ "severity": "error", "rule": v.rule, "message": v.description })).collect::<Vec<_>>() }),
+            ),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let nets = if m.pads.iter().any(|p| !p.net.is_empty()) {
+        json!({ "findings": [] })
+    } else {
+        json!({ "findings": [{ "severity": "error", "rule": "no_nets", "message": "No pad has a net: update the PCB from the schematic." }] })
+    };
+    let v = gate::verdict(&[
+        ("spec", Some(&spec_section)),
+        ("erc", erc.as_ref()),
+        ("drc", drc.as_ref()),
+        ("nets", Some(&nets)),
+        ("connectivity", eng.get("connectivity")),
+        ("power", eng.get("power")),
+        ("thermal", eng.get("thermal")),
+        ("return_paths", eng.get("return_paths")),
+    ]);
+    let rank = |s: &str| match s {
+        "blocked" => 0,
+        "error" => 1,
+        _ => 2,
+    };
+    let mut fix_first: Vec<Value> = [
+        &spec_section,
+        erc.as_ref().unwrap_or(&Value::Null),
+        drc.as_ref().unwrap_or(&Value::Null),
+        &nets,
+    ]
+    .into_iter()
+    .chain(
+        ["connectivity", "power", "thermal", "return_paths"]
+            .iter()
+            .filter_map(|k| eng.get(*k)),
+    )
+    .flat_map(|s| s["findings"].as_array().cloned().unwrap_or_default())
+    .collect();
+    fix_first.sort_by_key(|f| rank(f["severity"].as_str().unwrap_or("")));
+    fix_first.truncate(30);
+    Ok(
+        json!({ "verdict": v["verdict"], "checks": v["checks"], "fix_first": fix_first, "details": eng }),
+    )
+}
+
+async fn handle_release(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let schematic = args
+        .get("schematic")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
+    Ok(CallToolResult::json(
+        &release_report(&board, schematic, ctx).await?,
+    ))
 }

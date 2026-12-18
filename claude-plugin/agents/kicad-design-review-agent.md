@@ -35,7 +35,14 @@ If the project involves PCB layout, also load:
 ```
 load_toolset("pcb_components")
 load_toolset("pcb_routing")
+load_toolset("smart_layout")
 ```
+and run `release_check` and `check_board` on the board.
+
+Always check the design spec (`get_design_spec`): every rail has its real maximum current and
+every part that dissipates power is listed. Missing values are a WARNING that blocks layout.
+Check every IC, LED and connector pinout (pin numbers, names and footprint pads) against its
+datasheet table — a swapped supply or data pin found after routing costs the layout.
 
 ### Schematic scope
 

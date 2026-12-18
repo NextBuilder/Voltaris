@@ -214,8 +214,12 @@ Checks:
 ## Full Review Shortcut
 
 ```
+release_check(board)     # load_toolset('smart_layout')
 run_design_review()
 ```
+
+`release_check` is the gate: spec, ERC, DRC with schematic parity, nets, connectivity, power
+copper against IPC-2152/2221 at the spec currents, thermal and return paths. Only READY passes.
 
 Runs the aggregate design audits and produces a consolidated report. Use it to
 organize findings, not as a substitute for the direct ERC, DRC, and connectivity

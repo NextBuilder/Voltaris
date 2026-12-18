@@ -34,7 +34,8 @@ load_toolset("templates")
 ### Build Workflow
 
 **Step 1: Understand Requirements**
-- Clarify voltage rails, interfaces, constraints
+- Clarify voltage rails, interfaces, constraints; record every rail's maximum current and
+  every part that dissipates power with `set_design_spec` (load_toolset("smart_layout"))
 - Identify exact manufacturer parts, package suffixes, and authoritative datasheets
 - Identify key ICs and their support circuitry
 - Determine sheet hierarchy if the design is complex

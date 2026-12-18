@@ -18,6 +18,8 @@ Stage → skill → review agent:
 - Manufacturing files → kicad-manufacture → kicad-manufacture-agent
 - Simulation → kicad-simulation → —
 
+Hard rules: lock the requirements with set_design_spec before layout (the real current of every rail); check pinouts against datasheets before placement; a board is finished only when release_check says READY, and export_manufacturing_package refuses it otherwise. Never call a stage done from a partial check.
+
 A whole schematic can be delegated to kicad-schematic-build-agent and a whole layout to kicad-layout-agent. In Claude the names carry the plugin prefix (voltaris:kicad-schematic, voltaris:kicad-pro-review-agent). A client without subagents runs the agent's checklist itself as a separate pass. Tool results add a short [voltaris] line when a stage starts or ends; act on it.";
 
 struct Stage {
@@ -72,7 +74,8 @@ const WORKFLOW: Stage = Stage {
 
 fn stage(tool: &str, toolset: Option<&str>) -> Option<&'static Stage> {
     let by_tool = match tool {
-        "create_project" => Some(&WORKFLOW),
+        "create_project" | "set_design_spec" | "get_design_spec" => Some(&WORKFLOW),
+        "release_check" => Some(&REVIEW),
         "polish_board" | "add_board_text" | "import_svg_logo" => Some(&SILKSCREEN),
         "calc_impedance" | "route_differential_pair" | "analyze_net_lengths" => Some(&HIGH_SPEED),
         "calc_buck" | "calc_regulator_thermal" | "calc_trace_width" | "audit_power_rails" => {
@@ -86,6 +89,8 @@ fn stage(tool: &str, toolset: Option<&str>) -> Option<&'static Stage> {
         "smart_place"
         | "route_board"
         | "audit_layout"
+        | "check_board"
+        | "stitch_ground"
         | "score_placement"
         | "set_design_rules"
         | "set_predefined_sizes"
@@ -130,14 +135,17 @@ fn milestone(tool: &str, args: &Value) -> Option<&'static str> {
         "smart_place" if applied(args) => Some(
             "Placement applied: run score_placement and audit_layout, fix every overlap and lane finding, then route.",
         ),
+        "release_check" => Some(
+            "Only READY means done. Fix NOT READY and INCOMPLETE items in one pass (blocked first, then errors), run it again, then hand the board to the kicad-pro-review-agent once.",
+        ),
         "route_board" if applied(args) => Some(
-            "Routing applied: run audit_layout and run_drc. When copper and silkscreen are finished, run the kicad-pro-review-agent (Gate 6), fix every finding, and review again.",
+            "Routing applied: refill_zones, stitch_ground, then check_board, audit_layout and run_drc. When copper and silkscreen are finished, run the kicad-pro-review-agent (Gate 6), fix every finding, and review again.",
         ),
         "polish_board" if applied(args) => Some(
             "Silkscreen applied: when the layout is finished, run the kicad-pro-review-agent (Gate 6), fix every finding, and review again.",
         ),
         "run_drc" => Some(
-            "When DRC is clean and the layout is finished, run the kicad-pro-review-agent (Gate 6) before any manufacturing files; fix every finding and review again.",
+            "When DRC is clean and the layout is finished, run release_check; when it says READY, run the kicad-pro-review-agent (Gate 6) once before any manufacturing files.",
         ),
         "export_manufacturing_package" => Some(
             "Package exported: run the kicad-manufacture-agent to check it against the board before ordering; fix every finding and export again.",

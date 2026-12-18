@@ -23,7 +23,8 @@ pub fn tools() -> Vec<ToolDef> {
             "export_manufacturing_package",
             "Generate ALL files needed for PCB fabrication and assembly in one call: \
              Gerbers, drill files, BOM (fab-house format), and pick-and-place positions. \
-             Targets a specific fab house (JLCPCB, PCBWay, etc.). JLCPCB assembly requires the exact board open in KiCad with IPC enabled; native pad midpoints and board exports use one stable live snapshot.",
+             Targets a specific fab house (JLCPCB, PCBWay, etc.). JLCPCB assembly requires the exact board open in KiCad with IPC enabled; native pad midpoints and board exports use one stable live snapshot. \
+             Runs release_check first and writes nothing for a board that is NOT READY or INCOMPLETE unless accept_risks gives the user's reason.",
             json!({
                 "type": "object",
                 "properties": {
@@ -72,6 +73,10 @@ pub fn tools() -> Vec<ToolDef> {
                     "jlcpcb_cpl_corrections_path": {
                         "type": "string",
                         "description": "Optional path to a versioned JLCPCB CPL correction-policy JSON file. Project footprint rules override built-in rules, and exact designator overrides take highest precedence. Used only when fab_house is 'jlcpcb'."
+                    },
+                    "accept_risks": {
+                        "type": "string",
+                        "description": "Only when the user explicitly accepts the open release_check findings: their reason. Without it, a board that is NOT READY or INCOMPLETE is refused."
                     }
                 },
                 "required": ["board", "output_dir"]
@@ -174,6 +179,26 @@ async fn handle_export_manufacturing_package(
             "jlcpcb_cpl_corrections_path",
             "requires fab_house='jlcpcb' and include_assembly=true",
         ));
+    }
+
+    let accepted = args["accept_risks"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let gate = super::smart_layout::release_report(&board, schematic.clone(), ctx).await?;
+    let verdict = gate["verdict"].as_str().unwrap_or("INCOMPLETE").to_string();
+    if accepted.is_none() && (verdict == "NOT READY" || verdict == "INCOMPLETE") {
+        let mut refusal = CallToolResult::json(&json!({
+            "complete": false,
+            "files": [],
+            "release_gate": verdict,
+            "checks": gate["checks"],
+            "fix_first": gate["fix_first"],
+            "warnings": ["The release gate did not pass, so no files were written."],
+            "next_steps": ["Fix the items in fix_first and run release_check until it says READY, or pass accept_risks with the reason the user accepted the open findings."]
+        }));
+        refusal.is_error = true;
+        return Ok(refusal);
     }
 
     // Establish native geometry before creating/publishing any output. Keep the
@@ -1131,6 +1156,29 @@ async fn handle_validate_for_manufacturing(
         }
     };
 
+    let spec_raw = super::smart_layout::load_spec(&board);
+    if spec_raw.is_none() {
+        issues.push(json!({
+            "severity": "error",
+            "issue": "No design spec: power copper and part temperatures cannot be checked",
+            "fix": "set_design_spec with every rail's real maximum current, then re-run"
+        }));
+    }
+    let spec: super::smart_layout::gate::Spec = spec_raw
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if let Ok((eng, _, _)) = super::smart_layout::engineering(&content, &spec, None) {
+        for key in ["connectivity", "power", "thermal", "return_paths"] {
+            for f in eng[key]["findings"].as_array().cloned().unwrap_or_default() {
+                let severity = match f["severity"].as_str() {
+                    Some("warning") => "warning",
+                    _ => "error",
+                };
+                issues.push(json!({ "severity": severity, "issue": f["message"], "fix": f["fix"], "check": key }));
+            }
+        }
+    }
+
     let verdict = if issues.iter().any(|i| i["severity"] == "error") {
         "NOT READY"
     } else if !issues.is_empty() {
@@ -1345,6 +1393,7 @@ mod package_export_option_tests {
 
         let result = handle_export_manufacturing_package(
             &json!({
+                "accept_risks": "test harness",
                 "board": board.display().to_string(),
                 "output_dir": dir.path().join("package").display().to_string(),
                 "include_assembly": false

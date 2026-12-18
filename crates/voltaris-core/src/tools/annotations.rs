@@ -118,6 +118,8 @@ const EXACT: &[(&str, Class)] = &[
     ("run_ngspice", Class::ReadOnly),
     ("smart_place", Class::Destructive),
     ("polish_board", Class::Additive),
+    ("stitch_ground", Class::Additive),
+    ("release_check", Class::ReadOnly),
 ];
 
 const OPEN_WORLD: &[&str] = &[

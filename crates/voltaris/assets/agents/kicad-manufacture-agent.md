@@ -31,7 +31,8 @@ load_toolset('sch_export')
 load_toolset('visual_review')
 ```
 
-1. `run_erc` and `run_drc` are clean; `refill_zones` ran after the last copper change.
+1. `release_check` says READY (`refill_zones` ran after the last copper change); anything else
+   is a blocker unless the user accepted it in writing.
 2. `validate_for_manufacturing` and `audit_manufacturing`: every finding fixed or explained.
 3. `check_bom_health`: every fitted part has a value, footprint and orderable part number;
    DNP only as KiCad's DNP flag; alternates for single-source parts.

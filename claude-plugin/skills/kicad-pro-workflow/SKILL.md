@@ -45,8 +45,23 @@ Every gate below carries the lessons of our own boards: read
 its gate, so nothing is placed, labelled or reviewed twice.
 
 Ask the user only where the answer changes the design, and always offer suggested options.
-Show a short plan and get approval after Gate 1; after that, work through the gates and
-report at each one.
+Show a short plan and get approval after Gate 1; after that, work through the gates without
+status chatter and report once per gate.
+
+**Four hard rules** (each one cost one of our boards a rework):
+1. **Spec before layout.** `set_design_spec` stores the board size, keep-outs and the real
+   maximum current of every rail; power copper is sized from it and checked against IPC-2152.
+   Festix was routed for 3 A on a 10 A design because the current was never written down.
+2. **Pinout before placement.** Every IC, LED and connector pinout is checked against its
+   datasheet (pin table, `get_footprint_info`) before a part is placed — Scribe's SK6812 and
+   motor-connector fixes came after routing.
+3. **Evidence, not opinion.** A stage is done only when its checks ran and passed. Never say
+   "all good" from a partial check.
+4. **One release gate.** `release_check` must say READY; `export_manufacturing_package`
+   refuses anything else unless the user accepts the risk in writing (`accept_risks`).
+   ```
+   load_toolset('smart_layout')     # set_design_spec check_board stitch_ground release_check
+   ```
 
 ## Gate 0 — Requirements brief
 
@@ -65,7 +80,8 @@ Pin down, with suggested options for each:
   text (name and version) — these drive `smart_place` label lanes and `polish_board` captions
 - The power budget per source (battery, USB-C PD, DC jack) against the sum of the outputs
 
-Write the brief back to the user before Gate 1.
+Write the brief back to the user before Gate 1, then store it with `set_design_spec` (board,
+copper, rails with current_a, parts that dissipate power, fast nets).
 
 ## Gate 1 — Architecture, part selection, research
 
@@ -148,7 +164,8 @@ load_toolset('engineering')      # calc_impedance list_stackups calc_trace_width
 1. Stackup: for impedance-critical nets choose a preset (`list_stackups`) and solve widths with
    `calc_impedance` — USB 2.0 is a 90 Ω differential pair, RF feeds are 50 Ω (CPWG on 2/4-layer
    boards). Order the board with the same stackup.
-2. Net classes: power rails sized by `calc_trace_width` for their current; signal default;
+2. Net classes: power rails sized for their spec current (IPC-2152, `calc_trace_width`);
+   a rail too wide for a track gets a pour; signal default;
    USB pair; RF. Create with `create_netclass` and `assign_net_to_class`. Start from the
    values measured on shipped boards (kicad-product-board, section 3): 0.2 mm clearance,
    0.25 mm signal, 0.5 mm power, 0.6/0.3 mm vias.
@@ -204,18 +221,22 @@ load_toolset('smart_layout')     # route_board polish_board audit_layout
    Then `polish_board` with the Gate 0 `captions` for the product silkscreen (pin strips,
    caption badges, the name block), designators, the mirrored pour and stitching vias
    (kicad-pro-silkscreen skill, house style).
-4. `refill_zones`, then `run_drc`: 0 errors and 0 unconnected items.
-5. `analyze_net_lengths` on every differential pair and matched group: verdict pass.
+4. `refill_zones`, `stitch_ground` for any ground pad the pours miss, `refill_zones` again,
+   then `run_drc`: 0 errors and 0 unconnected items.
+5. `check_board`: every power net passes IPC-2152 with enough vias per layer change, no part
+   over its temperature limit, no fast net without a plane on the adjacent layer.
+6. `analyze_net_lengths` on every differential pair and matched group: verdict pass.
    ```
    load_toolset('signal_integrity') # analyze_net_lengths
    ```
-6. `run_design_checks` again — board_nets rules (minimum power trace widths) run now.
-7. `audit_layout`: engineering and beauty grades A, or every remaining finding explained.
+7. `run_design_checks` again — board_nets rules (minimum power trace widths) run now.
+8. `audit_layout`: engineering and beauty grades A, or every remaining finding explained.
 
 ## Gate 6 — Independent review
 
-A design must not grade itself. Delegate to the **kicad-pro-review-agent** (fresh context),
-then run your own pass:
+Run `release_check` first and fix everything it lists in one pass (blocked items, then
+errors). Then the design must not grade itself: delegate once to the **kicad-pro-review-agent**
+(fresh context), then run your own pass:
 
 ```
 load_toolset('design_review')    # run_design_review
@@ -236,7 +257,7 @@ load_toolset('enclosure')        # generate_enclosure
 load_toolset('firmware')         # generate_firmware_kit
 ```
 
-1. Load the kicad-manufacture skill. `validate_for_manufacturing`, then
+1. Load the kicad-manufacture skill. `release_check` READY, `validate_for_manufacturing`, then
    `export_manufacturing_package` (manufacturer-neutral: it must build at JLCPCB and PCBWay).
    Then hand the package to the **kicad-manufacture-agent**; fix every finding and export again
    until it reports READY TO ORDER.
@@ -250,6 +271,7 @@ load_toolset('firmware')         # generate_firmware_kit
 
 One table: each gate, its checks, the evidence (counts, verdicts), and status
 PASS / FAIL / INCOMPLETE, followed by the kicad-product-board scorecard with the measured value
-beside each target. The board is "ready to order" only when every gate is PASS. Always
+beside each target. The board is "ready to order" only when every gate is PASS and
+`release_check` says READY. Always
 recommend ordering a small first batch (5 boards) and following the bring-up plan before
 volume.
